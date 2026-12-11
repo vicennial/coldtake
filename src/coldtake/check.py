@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from .config import Config
 from .contracts import AttemptContext, Contract, Parsed, RunView
 from .failures import ProviderFailure
+from .providers import gemini_payload
 from .schemas import (
     CHECK_MAX_TIMEOUT_SECONDS,
     CheckAttempt,
@@ -373,13 +374,25 @@ class CheckContract(Contract):
 
 def _validate_strict_raw(raw: str, provider: str) -> None:
     """Reject duplicate JSON keys or non-finite numbers in raw provider output."""
-    if provider == "claude":
+    if provider in ("claude", "gemini"):
         decoder = json.JSONDecoder(
             object_pairs_hook=_no_duplicate_pairs, parse_constant=_reject_constant
         )
-        wrapper = decoder.decode(raw)
+        try:
+            wrapper = decoder.decode(raw)
+        except json.JSONDecodeError:
+            if provider != "gemini":
+                raise
+            # Gemini also accepts unwrapped JSON embedded in plain text.
+            extract_json_object_strict(raw)
+            return
         if isinstance(wrapper, dict):
             _check_finite(wrapper)
+            if provider == "gemini":
+                payload = gemini_payload(wrapper)
+                if isinstance(payload, str):
+                    extract_json_object_strict(payload)
+                return
             if isinstance(wrapper.get("structured_output"), dict):
                 return
             if isinstance(wrapper.get("result"), str):

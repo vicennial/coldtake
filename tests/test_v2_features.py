@@ -578,6 +578,57 @@ def test_gemini_provider_runs_cli_and_parses_envelope(tmp_path):
     assert comp.data["recommendation"] == "Check this architecture"
 
 
+@pytest.mark.parametrize(
+    ("key", "verdicts", "valid"),
+    [
+        ("response", '"verdict":"unsound","verdict":"sound"', False),
+        ("response", '"verdict":"sound","verdict":"unsound"', False),
+        ("result", '"verdict":"unsound","verdict":"sound"', False),
+        ("structured_output", '"verdict":"unsound","verdict":"sound"', False),
+        ("response", '"verdict":"sound"', True),
+    ],
+)
+def test_gemini_check_encoded_payload(tmp_path, key, verdicts, valid):
+    from coldtake.config import SubscriptionRoute
+
+    payload = "{" + verdicts + ',"key_risks":[],"recommendation":"ok","alternatives":[]}'
+    calls = tmp_path / "calls"
+    script = tmp_path / "fake-gemini"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdin.read()\n"
+        f"with open({str(calls)!r}, 'a') as log: log.write('1')\n"
+        f"print({json.dumps({key: payload})!r})\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    cfg = load_config().model_copy(
+        update={
+            "state_dir": str(tmp_path / "state"),
+            "subscription": {"google": SubscriptionRoute(provider="gemini", model="gem-check")},
+        }
+    )
+    engine = Engine(cfg, providers={"gemini": GeminiProvider(str(script))})
+    try:
+        engine.submit(
+            "chk-gemini",
+            {"question": "Check this.", "author_family": "openai"},
+            lead_family="openai",
+            contract=CONTRACT_CHECK,
+        )
+        out = engine.wait("chk-gemini", 10)
+    finally:
+        engine.close()
+    assert calls.read_text() == "1"
+    if valid:
+        assert out["status"] == "complete"
+        assert out["result"]["verdict"] == "sound"
+    else:
+        assert out["status"] == "failed"
+        assert out["reason"] == "schema_invalid"
+
+
 def test_cli_doctor_and_try_offline(tmp_path):
     env = {
         "HOME": str(tmp_path),
