@@ -129,6 +129,9 @@ otherwise, and is recomputed locally.
   treated as `charge_unknown`: the allowance stays held, the ladder stops, and nothing is
   ever released on a guess. A failure that carries a reply (`accepted`, `repair`) is
   committed.
+- An OpenRouter HTTP 200 whose choice has `finish_reason: content_filter` or a non-empty
+  `message.refusal` is a terminal `refusal` (accepted, its reported cost committed once),
+  whatever the content holds: it is never repaired and never accepted as a memo.
 - Model ids and efforts live in a user-editable YAML with sensible defaults.
 
 ## Budget (OpenRouter)

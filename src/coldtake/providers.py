@@ -1,8 +1,9 @@
 """Provider adapters. Adding a provider (for example a Gemini CLI in 0.2) means adding
 one class here and one entry in `build_providers`.
 
-CLI providers run tool-less and sandboxed with the prompt on stdin, never argv. They use
-the CLI's existing login; coldtake never reads, copies or stores login tokens.
+Built-in CLI providers use private working directories and provider-specific restrictions.
+Prompts go over stdin, never argv. The CLIs use their existing logins without coldtake
+reading, copying or storing login tokens.
 """
 
 from __future__ import annotations
@@ -227,13 +228,24 @@ class CLIProvider:
     def _environment() -> dict[str, str]:
         return {key: os.environ[key] for key in _PASS_ENV if key in os.environ}
 
-    def _run(self, command: list[str], prompt: str, timeout: float, cwd: str) -> tuple[str, str]:
+    def _run(
+        self,
+        command: list[str],
+        prompt: str,
+        timeout: float,
+        cwd: str,
+        *,
+        env_extra: Mapping[str, str] | None = None,
+    ) -> tuple[str, str]:
         """Run to completion; return (stdout, stderr) or raise a classified failure.
         Output is read as a stream and the process group is killed if it exceeds the bound."""
+        env = self._environment()
+        if env_extra:
+            env.update(env_extra)
         try:
             process = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=self._environment(), cwd=cwd, start_new_session=True,
+                env=env, cwd=cwd, start_new_session=True,
             )  # fmt: skip
         except OSError as exc:
             raise ProviderFailure(
@@ -401,7 +413,7 @@ class CodexProvider(CLIProvider):
 
 
 class GeminiProvider(CLIProvider):
-    """Generic Gemini CLI provider (read-only/sandboxed single-turn print mode, prompt on stdin)."""
+    """Run Gemini with a private home, an empty core tool list and no MCP or extensions."""
 
     name = "gemini"
 
@@ -411,12 +423,37 @@ class GeminiProvider(CLIProvider):
         del (
             schema
         )  # generic gemini CLI enforces structure via prompt instructions + local validation
-        command = [self.executable or self.name, "--output-format", "json"]
+        command = [
+            self.executable or self.name, "--output-format", "json",
+            "--extensions", "none", "--allowed-mcp-server-names", "__coldtake_no_mcp__",
+        ]  # fmt: skip
         if route.model:
             command += ["--model", route.model]
         with tempfile.TemporaryDirectory(prefix="coldtake-") as cwd:
             os.chmod(cwd, 0o700)
-            stdout, _ = self._run(command, prompt, timeout, cwd)
+            # Gemini merges user settings and may skip non-root-owned system files.
+            # Use the same restrictions in both scopes and keep global GEMINI.md out.
+            home = Path(cwd)
+            settings = home / ".gemini" / "settings.json"
+            settings.parent.mkdir(mode=0o700)
+            settings.write_text(
+                json.dumps({"mcpServers": {}, "tools": {"core": []}, "extensions": {}}),
+                encoding="utf-8",
+            )
+            env = {
+                "HOME": cwd,
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "XDG_DATA_HOME": str(home / ".local/share"),
+                "XDG_STATE_HOME": str(home / ".local/state"),
+                "XDG_CACHE_HOME": str(home / ".cache"),
+                "GEMINI_CLI_SYSTEM_SETTINGS_PATH": str(settings),
+            }
+            # Gemini can load its existing Google login directly by path.
+            credentials = Path.home() / ".gemini" / "oauth_creds.json"
+            if credentials.is_file():
+                env["GOOGLE_GENAI_USE_GCA"] = "true"
+                env["GOOGLE_APPLICATION_CREDENTIALS"] = str(credentials)
+            stdout, _ = self._run(command, prompt, timeout, cwd, env_extra=env)
         try:
             wrapper = json.loads(stdout)
         except ValueError:
@@ -639,8 +676,11 @@ class OpenRouterProvider:
         try:
             payload = json.loads(text)
             choice = payload["choices"][0]
-            content = choice["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            message = choice["message"]
+            refusal = message.get("refusal")
+            filtered = choice.get("finish_reason") == "content_filter"
+            content = None if refusal or filtered else message["content"]
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ProviderFailure(
                 "charge_unknown", "charge_unknown", "HTTP 200 without a usable completion",
                 cause_type=type(exc).__name__,
@@ -656,6 +696,15 @@ class OpenRouterProvider:
             )
             if isinstance(usage.get(name), int) and not isinstance(usage.get(name), bool)
         }
+        if refusal or filtered:
+            # A refusal or content filter is terminal even when content is present or looks
+            # schema-valid: never repair (another billable call) and never accept it as advice.
+            # The model answered, so the reported cost is committed once.
+            why = "content_filter" if filtered else "refusal"
+            raise ProviderFailure(
+                "refusal", "terminal", f"model declined ({why}): {redact(str(refusal or ''), 200)}",
+                cause_type="Refusal", accepted=True, cost_usd=cost, usage=usage_tokens,
+            )  # fmt: skip
         if choice.get("finish_reason") == "length" or not isinstance(content, str):
             raise ProviderFailure(
                 "invalid_output", "repair", "completion truncated or empty",

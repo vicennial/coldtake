@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
+import coldtake
 from coldtake.store import Store
 
 from .conftest import PACKET
@@ -25,7 +28,9 @@ def _server(rig, tmp_path, *args):
     home.mkdir(exist_ok=True)
     return subprocess.Popen(
         [sys.executable, "-m", "coldtake", "--config", str(rig.config_path), "serve", *args],
-        env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        # the subprocess runs the same coldtake package this test process imported
+        env={"HOME": str(home), "PATH": "/usr/bin:/bin",
+             "PYTHONPATH": str(Path(coldtake.__file__).resolve().parent.parent)},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )  # fmt: skip
 
@@ -200,3 +205,82 @@ def test_a_drain_that_times_out_exits_non_zero(make_rig, tmp_path):
         assert process.wait(30) == 1  # cut off: not a clean stop
     finally:
         _reap(process)
+
+
+# -- blocking tools must not hold the shutdown past the drain deadline ----------------------
+
+BLOCKING_CALLS = {
+    "coldtake_alternate": {"question": "Which database should we use?", "goals": ["ship"]},
+    "coldtake_review": {"question": "Which database should we use?", "primary_answer": "SQLite"},
+    "coldtake_panel": {"question": "Which database should we use?", "goals": ["ship"]},
+}
+
+
+def _alive(pid):
+    """Whether `pid` is a live (not zombie) process -- portable: no /proc needed."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # where /proc exists, an unreaped zombie is not alive
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return True
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def _fake_pids(rig):
+    """PIDs of every fake provider process started so far (each records its own PID)."""
+    pids = []
+    for fake in (rig.codex, rig.claude):
+        capture = fake.dir / "capture.jsonl"
+        lines = capture.read_text().splitlines() if capture.exists() else []
+        for line in lines:
+            try:
+                pids.append(json.loads(line)["pid"])
+            except ValueError:  # a line the fake is still writing
+                continue
+    return pids
+
+
+def _live_fakes(rig):
+    return [pid for pid in _fake_pids(rig) if _alive(pid)]
+
+
+@pytest.mark.parametrize("tool", sorted(BLOCKING_CALLS))
+def test_sigterm_during_a_blocking_tool_honors_the_drain_deadline(make_rig, tmp_path, tool):
+    # same_family: a panel needs two members, so the lead's own family is the second one
+    rig = make_rig({"limits": {"drain_seconds": 1, "block_seconds": 40}}, same_family=True)
+    for fake in (rig.codex, rig.claude):
+        fake.script(advisor=[{"sleep": 30, "then": {"json": memo("never")}}])
+    process = _server(rig, tmp_path)
+    try:
+
+        def send(message):
+            process.stdin.write((json.dumps(message) + "\n").encode())
+            process.stdin.flush()
+
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "claude-code", "version": "1"}}})  # fmt: skip
+        process.stdout.readline()
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        arguments = {"request_id": "b1", "packet": BLOCKING_CALLS[tool]}
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+              "params": {"name": tool, "arguments": arguments}})  # fmt: skip
+        end = time.monotonic() + 20
+        while not _live_fakes(rig) and time.monotonic() < end:
+            time.sleep(0.1)
+        assert _live_fakes(rig), "the fake provider was never started"
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(30) == 1  # the drain timed out: not a clean stop
+        assert time.monotonic() - started < 5
+    finally:
+        _reap(process)
+    end = time.monotonic() + 3
+    while _live_fakes(rig) and time.monotonic() < end:
+        time.sleep(0.1)
+    assert not _live_fakes(rig)  # the provider process groups were killed

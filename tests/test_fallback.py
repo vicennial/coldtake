@@ -7,8 +7,8 @@ import pytest
 
 from coldtake.failures import classify
 
-from .conftest import PACKET
-from .fakes import FakeRouter, memo
+from .conftest import OPTIONS, PACKET
+from .fakes import FakeRouter, choice_memo, memo
 
 
 @pytest.mark.parametrize(
@@ -45,6 +45,33 @@ def test_quota_falls_back_to_the_paid_route(make_rig):
     assert "models" not in body and body["max_tokens"] > 0 and body["stream"] is False
     assert [a["outcome"] for a in rig.attempts()] == ["quota", "ok"]
     assert [a["fallback"] for a in rig.attempts()] == [0, 1]
+
+
+@pytest.mark.parametrize("max_paid_members", [1, 2])
+def test_panel_replacements_respect_max_paid_members(make_rig, max_paid_members):
+    router = FakeRouter(choice_memo("pg"), choice_memo("lite"))
+    rig = make_rig(
+        {
+            "panel": {"max_members": 2, "max_paid_members": max_paid_members},
+            "binaries": {"gemini": "/nonexistent/gemini"},
+        },
+        router,
+        same_family=True,
+    )
+    rig.claude.script(advisor=[{"claude_error": "You've reached your usage limit"}])
+    rig.codex.script(advisor=[{"error": "You've hit your usage limit"}])
+    out = rig.run({**PACKET, "mode": "panel", "options": OPTIONS}, lead="other")
+
+    assert len(router.requests) == max_paid_members
+    with rig.engine.store.connect() as db:
+        statuses = [row["status"] for row in db.execute("SELECT status FROM ledger")]
+    assert statuses == ["committed"] * max_paid_members
+    if max_paid_members == 1:
+        assert out["status"] == "failed" and out["reason"] == "panel_incomplete"
+        assert [m["billing"] for m in out["partial_memos"]] == ["paid"]
+    else:
+        assert out["status"] == "complete"
+        assert [m["billing"] for m in out["result"]["memos"]] == ["paid", "paid"]
 
 
 def test_claude_error_envelope_is_classified(make_rig):

@@ -7,6 +7,7 @@ module owns the lifecycle and public Engine API.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import threading
@@ -22,7 +23,7 @@ from pydantic import BaseModel, ValidationError
 from .budget import Ledger
 from .check import CheckContract
 from .config import Config
-from .contracts import Contract, CoreContract, RunView, contract_uses_judge
+from .contracts import Contract, CoreContract, RunView
 from .failures import ProviderFailure, redact
 from .planner import (
     MEMO_ESTIMATE_BYTES,
@@ -247,13 +248,6 @@ class Engine:
         plan = self.plan(
             handler, parsed.packet, lead_family, prompt, len(parsed.sealed.answer or "")
         )
-        limits = self.config.limits
-        uses_judge = contract_uses_judge(handler, parsed.packet, has_sealed=parsed.sealed.present)
-        reserved = (
-            self._runner.main_seconds(handler)
-            + (self._runner.repair_seconds(handler) or 0)
-            + (limits.judge_seconds if uses_judge else 0)
-        )
         try:
             row, created = self.store.create_run(
                 key,
@@ -268,8 +262,8 @@ class Engine:
                 warnings=parsed.warnings,
                 plan_json=json.dumps(plan_view(plan)),
                 instance=self.instance,
-                lease_seconds=limits.lease_seconds,
-                job_seconds=reserved,
+                lease_seconds=self.config.limits.lease_seconds,
+                job_seconds=None,
             )
         except CollisionError as exc:
             raise InvalidRequest(str(exc)) from exc
@@ -286,7 +280,6 @@ class Engine:
             packet=handler.load_packet(row["packet_json"]),
             sealed=Sealed(answer=row["sealed_answer"], choice=row["sealed_choice"]),
             lead=row["lead_family"],
-            advisor_deadline=row["created_at"] + self._runner.main_seconds(handler),
         )
         done = threading.Event()
         thread = threading.Thread(target=self._worker, args=(job, done), daemon=True)
@@ -349,6 +342,7 @@ class Engine:
                         "failed", "cancelled", {"type": "Cancelled", "message": "lease lost"}
                     )
                 acquired = self._slots.acquire(timeout=0.25)
+            self._runner.start_round(job)
             self._finish_complete(job, self._execute(job))
         except ProviderFailure as failure:
             self._fail(job, job_failure_from_provider(failure))
@@ -586,6 +580,23 @@ class Engine:
                 done.wait(timeout=remaining)
             else:
                 time.sleep(POLL_SECONDS if remaining is None else min(POLL_SECONDS, remaining))
+
+    async def wait_async(self, request_id: str, timeout: float | None) -> dict[str, Any]:
+        """Like `wait`, but never parks an executor thread for the whole wait: each status
+        read runs briefly in a worker thread and the sleeps happen on the event loop, so
+        long blocking tool calls cannot starve status/result calls sharing the pool."""
+        end = None if timeout is None else time.monotonic() + timeout
+        while True:
+            row = await asyncio.to_thread(self._row, request_id)
+            if row is None or row["status"] in TERMINAL:
+                break
+            remaining = None if end is None else end - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                break
+            await asyncio.sleep(
+                POLL_SECONDS if remaining is None else min(POLL_SECONDS, remaining)
+            )
+        return await asyncio.to_thread(self.result, request_id)
 
     def close(self, drain_seconds: float | None = None) -> bool:
         drained = self.drain(drain_seconds)

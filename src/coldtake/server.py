@@ -190,22 +190,16 @@ def _register_builtins(api: ExtensionAPI, engine: Engine, config: Config) -> Non
         lead = api.lead_family(ctx)
         payload = packet.model_dump(exclude_none=True)
 
-        def go() -> dict:
-            engine.submit(request_id, payload, lead_family=lead, mode="review")
-            return engine.wait(request_id, block)
-
-        return await asyncio.to_thread(go)
+        await asyncio.to_thread(engine.submit, request_id, payload, lead_family=lead, mode="review")
+        return await engine.wait_async(request_id, block)
 
     def blocking_blind(mode: str, description: str) -> None:
         async def run(request_id: RequestId, packet: BlindPacket, ctx: Context) -> dict:
             lead = api.lead_family(ctx)
             payload = packet.model_dump(exclude_none=True)
 
-            def go() -> dict:
-                engine.submit(request_id, payload, lead_family=lead, mode=mode)
-                return engine.wait(request_id, block)
-
-            return await asyncio.to_thread(go)
+            await asyncio.to_thread(engine.submit, request_id, payload, lead_family=lead, mode=mode)
+            return await engine.wait_async(request_id, block)
 
         run.__name__ = f"coldtake_{mode}"
         api.tool(f"coldtake_{mode}", description)(run)

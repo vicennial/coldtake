@@ -171,3 +171,39 @@ def test_subscription_failures_never_become_charge_unknown(make_rig, spec):
     assert "charge_unknown" not in {a["outcome"] for a in attempts}
     with rig.engine.store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM ledger").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("content", [None, "", "VALID_MEMO"])
+@pytest.mark.parametrize(
+    "finish, refusal",
+    [("content_filter", "I can't help with that."), ("stop", "I can't help with that."),
+     ("content_filter", None)],
+)  # fmt: skip
+def test_openrouter_refusal_is_terminal_and_committed_once(make_rig, content, finish, refusal):
+    import json
+
+    if content == "VALID_MEMO":
+        content = json.dumps(memo("filtered advice"))
+    message = {"content": content}
+    if refusal is not None:
+        message["refusal"] = refusal
+    body = {
+        "model": "fake/model",
+        "choices": [{"finish_reason": finish, "message": message}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3, "cost": 0.02},
+    }
+    router = FakeRouter(httpx.Response(200, json=body), memo("never used"))
+    rig = make_rig(router=router)
+    rig.codex.script(advisor=QUOTA)
+    out = rig.run(PACKET)
+    assert out["status"] == "failed" and out["reason"] == "refusal"
+    assert "result" not in out or not out["result"]
+    assert len(router.requests) == 1  # no repair, no fallback
+    with rig.engine.store.connect() as db:
+        rows = [tuple(r) for r in db.execute("SELECT status, actual_cost FROM ledger")]
+    assert rows == [("committed", pytest.approx(0.02))]
+    assert rig.engine.ledger.spent_today() == pytest.approx(0.02)
+    assert [(a["billing"], a["outcome"]) for a in rig.attempts()] == [
+        ("subscription", "quota"),
+        ("paid", "refusal"),
+    ]
