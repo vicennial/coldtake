@@ -412,6 +412,15 @@ class CodexProvider(CLIProvider):
             return Completion(extract_json_object(text), raw=text)
 
 
+def gemini_payload(wrapper: dict[str, Any]) -> dict[str, Any] | str:
+    """Select the Gemini payload before decoding any embedded JSON."""
+    for key in ("structured_output", "response", "result"):
+        value = wrapper.get(key)
+        if isinstance(value, (dict, str)):
+            return value
+    return wrapper
+
+
 class GeminiProvider(CLIProvider):
     """Run Gemini with a private home, an empty core tool list and no MCP or extensions."""
 
@@ -461,12 +470,10 @@ class GeminiProvider(CLIProvider):
         if isinstance(wrapper, dict):
             if wrapper.get("error"):
                 raise classify(str(wrapper["error"]))
-            for key in ("structured_output", "response", "result"):
-                val = wrapper.get(key)
-                if isinstance(val, dict):
-                    return Completion(val, raw=stdout)
-                if isinstance(val, str):
-                    return Completion(extract_json_object(val), raw=stdout)
+            payload = gemini_payload(wrapper)
+            if isinstance(payload, str):
+                payload = extract_json_object(payload)
+            return Completion(payload, raw=stdout)
         return Completion(extract_json_object(stdout), raw=stdout)
 
 
