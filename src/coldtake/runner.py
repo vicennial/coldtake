@@ -321,8 +321,15 @@ class Runner:
         if terminals:
             raise next((f for f in terminals if f.status == "charge_unknown"), terminals[0])
         for slot in lost:
+            # The default reserve can offer several routes for the same paid seat.
+            paid = sum(m["billing"] == "paid" for m in results.values())
+            at_paid_limit = (
+                not self.config.routing.resolver and paid >= self.config.panel.max_paid_members
+            )
             while reserve and slot not in results:
                 ladder = self._eligible(job, reserve.pop(0), results.values())
+                if at_paid_limit:
+                    ladder = tuple(r for r in ladder if r.billing != "paid")
                 if not ladder:
                     continue
                 try:
@@ -344,16 +351,22 @@ class Runner:
         families = {m["family"] for m in seated}
         return tuple(r for r in ladder if r.family not in families and not job.has_failed(r))
 
-    def _escalate(
-        self, job: Job, plan: Plan, slot: int, memos: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
+    def start_round(self, job: Job) -> None:
+        """Start the advisor budget and reserve time for repair and judging."""
         handler = job.contract
         assert handler is not None  # noqa: S101
         job.advisor_deadline = self.store.clock() + self.main_seconds(handler)
         limits = self.config.limits
         uses_judge = contract_uses_judge(handler, job.packet, has_sealed=job.sealed.present)
         tail = (self.repair_seconds(handler) or 0) + (limits.judge_seconds if uses_judge else 0)
-        self.store.extend_deadline(job.request_id, self.instance, job.advisor_deadline + tail)
+        deadline = job.advisor_deadline + tail
+        if not self.store.extend_deadline(job.request_id, self.instance, deadline):
+            raise JobFailure("failed", "cancelled", {"type": "Cancelled", "message": "lease lost"})
+
+    def _escalate(
+        self, job: Job, plan: Plan, slot: int, memos: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        self.start_round(job)
         for pooled in (as_ladder(x) for x in plan.escalation):
             ladder = self._eligible(job, pooled, memos)
             if not ladder:

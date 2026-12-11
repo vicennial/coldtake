@@ -38,8 +38,9 @@ def clocked(rig):
     return rig
 
 
-def test_expired_lease_becomes_lost_on_read(clocked):
-    ghost(clocked.engine)
+@pytest.mark.parametrize("job", [100, None], ids=["executing", "queued"])
+def test_expired_lease_becomes_lost_on_read(clocked, job):
+    ghost(clocked.engine, job=job)
     assert clocked.engine.status("ghost")["status"] == "running"
     clocked.engine.store.clock.now += 11
     view = clocked.engine.status("ghost")
@@ -181,3 +182,64 @@ def test_distinct_terminal_statuses_are_counted_separately_in_stats(clocked):
     clocked.engine.status("g2")
     runs = collect(clocked.engine.store)["runs"]["alternate"]
     assert runs == {"charge_unknown": 1, "timed_out": 1}
+
+
+def test_queued_job_gets_full_deadline_after_slot_acquired(make_rig):
+    """Time spent waiting for a worker slot must not be charged against the job deadline."""
+    import threading
+
+    from coldtake.routing import Plan
+
+    from .helpers import S, Scripted, spy_rig
+
+    started = threading.Event()
+    gate = threading.Event()
+    timeouts = []
+
+    class Recording(Scripted):
+        def complete(self, prompt, schema, route, timeout):
+            if "COLDTAKE_ROLE: judge" not in prompt:
+                timeouts.append(timeout)
+                if len(timeouts) == 1:
+                    started.set()
+                    gate.wait(10)
+            return super().complete(prompt, schema, route, timeout)
+
+    limits = {"max_concurrent_jobs": 1, "job_seconds": 2, "attempt_seconds": 2,
+              "judge_seconds": 1}  # fmt: skip
+    rig, _ = spy_rig(make_rig, lambda ctx: Plan(chain=(S("m1"),)), Recording(), limits=limits)
+    rig.engine.submit("a", PACKET, lead_family="anthropic")
+    assert started.wait(5)
+    rig.engine.submit("b", PACKET, lead_family="anthropic")
+    threading.Timer(2.5, gate.set).start()
+    out = rig.engine.wait("b", 10)
+    assert out["status"] == "complete", out
+    assert len(timeouts) == 2
+    assert timeouts[1] >= 1.9
+    assert rig.engine.wait("a", 10)["status"] == "complete"
+
+
+def test_queued_job_survives_reconciliation_past_deadline_grace(make_rig):
+    from coldtake.routing import Plan
+    from coldtake.store import DEADLINE_GRACE_SECONDS
+
+    from .helpers import S, spy_rig
+
+    rig, provider = spy_rig(
+        make_rig,
+        lambda ctx: Plan(chain=(S("m1"),)),
+        limits={"max_concurrent_jobs": 1, "job_seconds": 2, "lease_seconds": 60},
+    )
+    engine = rig.engine
+    clock = engine.store.clock = Clock()
+    with engine._slots:
+        engine.submit("queued", PACKET, lead_family="anthropic")
+        clock.now += 45
+        assert engine.store.heartbeat("queued", engine.instance, 60)
+        clock.now += DEADLINE_GRACE_SECONDS + 1
+        assert engine.status("queued")["status"] == "running"
+        assert not provider.calls()
+
+    assert engine.wait("queued", 10)["status"] == "complete"
+    assert engine.store.get_run("queued")["deadline_at"] == clock.now + 2
+    assert len(provider.calls("advisor")) == 1

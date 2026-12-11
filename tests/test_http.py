@@ -8,6 +8,7 @@ import json
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import httpx
@@ -112,3 +113,55 @@ def test_loopback_names_are_recognised():
     from coldtake.cli import _is_loopback
 
     assert all(_is_loopback(h) for h in ("127.0.0.1", "localhost", "::1"))
+
+
+def test_blocking_tools_do_not_starve_status(make_rig):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from coldtake.server import build_server
+
+    rig = make_rig()
+    rig.codex.script(advisor=[{"json": memo("one")}, {"json": memo("two")}])
+    release = threading.Event()
+    execute = rig.engine._execute
+
+    def gated(job):
+        release.wait(20)
+        return execute(job)
+
+    rig.engine._execute = gated
+    server = build_server(rig.config, rig.engine)
+
+    def payload(text):
+        return json.loads(text[0].text if isinstance(text, list) else text[0][0].text)
+
+    async def flow():
+        loop = asyncio.get_running_loop()
+        pool = ThreadPoolExecutor(2)
+        loop.set_default_executor(pool)
+        calls = [
+            asyncio.create_task(
+                server.call_tool("coldtake_alternate", {"request_id": rid, "packet": PACKET})
+            )
+            for rid in ("blk-1", "blk-2")
+        ]
+        try:
+            for _ in range(40):
+                status = payload(
+                    await asyncio.wait_for(
+                        server.call_tool("coldtake_status", {"request_id": "blk-1"}), 1.0
+                    )
+                )
+                if status["status"] != "not_found":
+                    break
+                await asyncio.sleep(0.05)
+            assert status["status"] == "running"
+        finally:
+            release.set()
+        done = await asyncio.wait_for(asyncio.gather(*calls), 30)
+        return [payload(item)["status"] for item in done]
+
+    try:
+        assert asyncio.run(flow()) == ["complete", "complete"]
+    finally:
+        release.set()

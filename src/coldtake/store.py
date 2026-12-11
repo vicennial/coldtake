@@ -10,10 +10,13 @@ import contextlib
 import json
 import os
 import sqlite3
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+
+from .schemas import sha256_hex
 
 RECORD_VERSION = 1
 # PRAGMA user_version; 2 added runs.plan_json and runs.progress_json, 3 runs.failed_route_billing
@@ -24,6 +27,7 @@ _ADDED_COLUMNS = (
     ("failed_route_billing", "TEXT"),
 )
 DEADLINE_GRACE_SECONDS = 30
+NO_DEADLINE = 0.0  # deadline_at is NOT NULL, even while waiting for a worker slot.
 TERMINAL = {"complete", "failed", "timed_out", "lost", "charge_unknown"}
 
 _SCHEMA = """
@@ -190,7 +194,7 @@ class Store:
         plan_json: str | None = None,
         instance: str,
         lease_seconds: float,
-        job_seconds: float,
+        job_seconds: float | None,
     ) -> tuple[dict[str, Any], bool]:
         """Insert a new running job, or return the existing one for the same packet."""
         now = self.clock()
@@ -212,7 +216,8 @@ class Store:
                     sealed_answer,
                     sealed_choice, sealed_sha256, lead_family, json.dumps(warnings), plan_json, now,
                     now,
-                    now + job_seconds, instance, os.getpid(), now, now + lease_seconds,
+                    NO_DEADLINE if job_seconds is None else now + job_seconds,
+                    instance, os.getpid(), now, now + lease_seconds,
                 ),
             )  # fmt: skip
             return dict(
@@ -281,13 +286,14 @@ class Store:
                 (json.dumps(progress), request_id),
             )
 
-    def extend_deadline(self, request_id: str, instance: str, deadline_at: float) -> None:
+    def extend_deadline(self, request_id: str, instance: str, deadline_at: float) -> bool:
         with self.connect() as db:
-            db.execute(
+            cursor = db.execute(
                 "UPDATE runs SET deadline_at=MAX(deadline_at, ?) WHERE request_id=?"
                 " AND status='running' AND owner_instance=?",
                 (deadline_at, request_id, instance),
             )
+        return cursor.rowcount == 1
 
     def finish(
         self,
@@ -352,12 +358,16 @@ class Store:
             )
 
     def write_result_file(self, request_id: str, text: str) -> Path:
-        path = self.root / "results" / f"{request_id.replace(':', '__')}.json"
-        tmp = path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(tmp, path)
+        # Hash the full namespaced key. Legacy filenames always start with an alphanumeric.
+        path = self.root / "results" / f"_{sha256_hex(request_id)}.json"
+        fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
         return path
 
     # -- recovery --------------------------------------------------------------
@@ -388,7 +398,8 @@ class Store:
         recovered = []
         for row in rows:
             expired = row["lease_expires_at"] is None or row["lease_expires_at"] < now
-            late = now > row["deadline_at"] + DEADLINE_GRACE_SECONDS
+            deadline = row["deadline_at"]
+            late = deadline != NO_DEADLINE and now > deadline + DEADLINE_GRACE_SECONDS
             orphaned = row["owner_pid"] is not None and (
                 not _pid_alive(row["owner_pid"])
                 or (startup_instance and row["owner_instance"] != startup_instance

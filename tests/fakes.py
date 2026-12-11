@@ -24,7 +24,7 @@ elif "--json-schema" in args:
     schema = json.loads(args[args.index("--json-schema") + 1])
 with open(os.path.join(D, "capture.jsonl"), "a") as handle:
     handle.write(json.dumps({{"kind": KIND, "role": role, "stdin": stdin, "argv": args,
-                              "schema": schema}}) + "\n")
+                              "schema": schema, "pid": os.getpid()}}) + "\n")
 scenario = json.load(open(os.path.join(D, "scenario.json")))
 specs = scenario.get(role) or scenario.get("default") or [{{"error": "no scenario", "code": 9}}]
 counter = os.path.join(D, "count-" + role)
